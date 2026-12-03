@@ -1,12 +1,93 @@
 """Unit and security tests for enrichment.metadata.snapshot."""
 
 import contextlib
+import importlib
+import importlib.util
 import io
 import pathlib
+import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
-from enrichment.metadata import snapshot
+
+def _load_snapshot_module():
+  try:
+    has_dataplex = (
+      importlib.util.find_spec('google.cloud.dataplex_v1') is not None
+    )
+  except ModuleNotFoundError:
+    has_dataplex = False
+
+  if not has_dataplex and 'google.cloud.dataplex_v1' not in sys.modules:
+    import google
+    from google.protobuf import struct_pb2
+
+    cloud_pkg = sys.modules.get('google.cloud')
+    if cloud_pkg is None:
+      cloud_pkg = types.ModuleType('google.cloud')
+      cloud_pkg.__path__ = []
+      sys.modules['google.cloud'] = cloud_pkg
+      setattr(google, 'cloud', cloud_pkg)
+
+    dataplex_mod = types.ModuleType('google.cloud.dataplex_v1')
+
+    class _CatalogServiceClient:
+      def search_entries(self, request=None):
+        raise NotImplementedError
+
+      def list_entries(self, request=None):
+        raise NotImplementedError
+
+      def get_entry(self, request=None):
+        raise NotImplementedError
+
+      def update_entry(self, request=None):
+        raise NotImplementedError
+
+    class _EntrySource:
+      def __init__(self, location='', resource=''):
+        self.location = location
+        self.resource = resource
+
+    class _Entry:
+      def __init__(self, name='', entry_source=None):
+        self.name = name
+        self.entry_source = entry_source or _EntrySource()
+        self._pb = struct_pb2.Struct()
+        data = {}
+        if name:
+          data['name'] = name
+        if self.entry_source.resource:
+          data['entrySource'] = {'resource': self.entry_source.resource}
+        self._pb.update(data)
+
+      @classmethod
+      def pb(cls, entry):
+        return entry._pb
+
+    class _Message(types.SimpleNamespace):
+      pass
+
+    dataplex_mod.CatalogServiceClient = _CatalogServiceClient
+    dataplex_mod.EntrySource = _EntrySource
+    dataplex_mod.Entry = _Entry
+    dataplex_mod.SearchEntriesRequest = _Message
+    dataplex_mod.SearchEntriesResult = _Message
+    dataplex_mod.SearchEntriesResponse = _Message
+    dataplex_mod.ListEntriesRequest = _Message
+    dataplex_mod.ListEntriesResponse = _Message
+    dataplex_mod.GetEntryRequest = _Message
+    dataplex_mod.UpdateEntryRequest = _Message
+
+    sys.modules['google.cloud.dataplex_v1'] = dataplex_mod
+    setattr(cloud_pkg, 'dataplex_v1', dataplex_mod)
+
+  return importlib.import_module('enrichment.metadata.snapshot')
+
+
+snapshot = _load_snapshot_module()
 
 
 SAMPLE_ENTRY_MD = """---
@@ -108,34 +189,72 @@ class TestSnapshot(unittest.TestCase):
 
     for payload in payloads:
       with self.subTest(payload=payload):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(
+          ValueError, 'table_name resolves outside snapshot directory'
+        ):
           snapshot._safe_table_path(self.snap_dir, payload)
 
   def test_update_and_show_entry_block_path_traversal(self):
     outside = self.root / 'secret.md'
     outside.write_text(SAMPLE_ENTRY_MD)
 
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(
+      ValueError, 'table_name resolves outside snapshot directory'
+    ):
       snapshot.update_entry(self.snap_dir, self.out_dir, '../secret', 'PWNED')
     self.assertEqual(outside.read_text(), SAMPLE_ENTRY_MD)
 
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-      with self.assertRaises(ValueError):
+      with self.assertRaisesRegex(
+        ValueError, 'table_name resolves outside snapshot directory'
+      ):
         snapshot.show_entry(self.snap_dir, '../secret')
     self.assertEqual(buf.getvalue(), '')
 
   def test_symlink_escape_is_blocked(self):
     outside = self.root / 'secret.md'
     outside.write_text(SAMPLE_ENTRY_MD)
-    symlink_in_snap = self.snap_dir / 'evil.md'
-    symlink_in_snap.symlink_to(outside)
+    (self.snap_dir / 'evil.md').symlink_to(outside)
 
-    with self.assertRaises(ValueError):
+    valid_snap_dir = self.root / 'valid_snap'
+    valid_snap_dir.mkdir()
+    (valid_snap_dir / 'evil.md').write_text(SAMPLE_ENTRY_MD)
+    (self.out_dir / 'evil.md').symlink_to(outside)
+
+    with self.assertRaisesRegex(
+      ValueError, 'table_name resolves outside snapshot directory'
+    ):
       snapshot.show_entry(self.snap_dir, 'evil')
 
-    with self.assertRaises(ValueError):
-      snapshot.update_entry(self.snap_dir, self.out_dir, 'evil', 'PWNED')
+    with self.assertRaisesRegex(
+      ValueError, 'table_name resolves outside snapshot directory'
+    ):
+      snapshot.list_entries(self.snap_dir)
+
+    fake_client = mock.create_autospec(
+      snapshot.dataplex.CatalogServiceClient, instance=True
+    )
+    with mock.patch.object(
+      snapshot.dataplex,
+      'CatalogServiceClient',
+      return_value=fake_client,
+    ):
+      with self.assertRaisesRegex(
+        ValueError, 'table_name resolves outside snapshot directory'
+      ):
+        snapshot.publish_entries(self.snap_dir)
+    fake_client.update_entry.assert_not_called()
+
+    with self.assertRaisesRegex(
+      ValueError, 'table_name resolves outside snapshot directory'
+    ):
+      snapshot.update_entry(self.snap_dir, valid_snap_dir, 'evil', 'PWNED')
+
+    with self.assertRaisesRegex(
+      ValueError, 'table_name resolves outside snapshot directory'
+    ):
+      snapshot.update_entry(valid_snap_dir, self.out_dir, 'evil', 'PWNED')
     self.assertEqual(outside.read_text(), SAMPLE_ENTRY_MD)
 
   def test_dangling_symlink_escape_in_out_dir_is_blocked(self):
@@ -145,9 +264,67 @@ class TestSnapshot(unittest.TestCase):
     outside_target = self.root / 'pwned.md'
     (self.out_dir / f'{table_name}.md').symlink_to(outside_target)
 
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(
+      ValueError, 'table_name resolves outside snapshot directory'
+    ):
       snapshot.update_entry(self.snap_dir, self.out_dir, table_name, 'PWNED')
     self.assertFalse(outside_target.exists())
+
+  def test_intra_directory_and_circular_symlinks_are_blocked(self):
+    target = self.snap_dir / 'proj.ds.other.md'
+    target.write_text(SAMPLE_ENTRY_MD)
+    (self.snap_dir / 'proj.ds.alias.md').symlink_to(target)
+    (self.snap_dir / 'proj.ds.loop.md').symlink_to(
+      self.snap_dir / 'proj.ds.loop.md'
+    )
+
+    for symlink_stem in ('proj.ds.alias', 'proj.ds.loop'):
+      with self.subTest(symlink_stem=symlink_stem):
+        with self.assertRaisesRegex(
+          ValueError, 'table_name resolves outside snapshot directory'
+        ):
+          snapshot.show_entry(self.snap_dir, symlink_stem)
+
+    with self.assertRaisesRegex(
+      ValueError, 'table_name resolves outside snapshot directory'
+    ):
+      snapshot.list_entries(self.snap_dir)
+
+  def test_download_entries_rejects_traversal_resource_name(self):
+    fake_client = mock.create_autospec(
+      snapshot.dataplex.CatalogServiceClient, instance=True
+    )
+    dataset_entry = snapshot.dataplex.Entry(
+      name='projects/proj/locations/us/entryGroups/@bigquery/entries/ds',
+      entry_source=snapshot.dataplex.EntrySource(location='us'),
+    )
+    fake_client.search_entries.return_value = (
+      snapshot.dataplex.SearchEntriesResponse(
+        results=[
+          snapshot.dataplex.SearchEntriesResult(dataplex_entry=dataset_entry)
+        ]
+      )
+    )
+    malicious_entry = snapshot.dataplex.Entry(
+      name='projects/proj/locations/us/entryGroups/@bigquery/entries/tbl',
+      entry_source=snapshot.dataplex.EntrySource(
+        resource='projects/proj/datasets/ds/tables/..\\outside'
+      ),
+    )
+    fake_client.list_entries.return_value = (
+      snapshot.dataplex.ListEntriesResponse(entries=[malicious_entry])
+    )
+    fake_client.get_entry.return_value = malicious_entry
+
+    with mock.patch.object(
+      snapshot.dataplex,
+      'CatalogServiceClient',
+      return_value=fake_client,
+    ):
+      with self.assertRaisesRegex(
+        ValueError, 'table_name resolves outside snapshot directory'
+      ):
+        snapshot.download_entries(self.snap_dir, 'proj.ds')
 
 
 if __name__ == '__main__':
